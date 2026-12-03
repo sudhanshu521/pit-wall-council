@@ -1,0 +1,226 @@
+diff --git a/scripts/pit_decisions/pitwall/consumer.py b/scripts/pit_decisions/pitwall/consumer.py
+index 4c9e1c6..577d1c5 100644
+--- a/scripts/pit_decisions/pitwall/consumer.py
++++ b/scripts/pit_decisions/pitwall/consumer.py
+@@ -49,11 +49,13 @@ TELEMETRY_TOPIC = "car_telemetry"
+ STANDINGS_TOPIC = "race_standings"
+ CAR_STATE_TOPIC = "car_state"
+ PIT_DECISIONS_TOPIC = "pit_decisions"
++CHIEF_TOPIC = "chief_decisions"
++UNDERCUT_TOPIC = "undercut_calls"
+ 
+ # Topics we want from the beginning: the keyed standings snapshot table plus the
+ # low-volume lab outputs. Only the high-volume telemetry stream tails from the end.
+-EARLIEST_TOPICS = {STANDINGS_TOPIC, CAR_STATE_TOPIC, PIT_DECISIONS_TOPIC}
+-ALL_TOPICS = [TELEMETRY_TOPIC, STANDINGS_TOPIC, CAR_STATE_TOPIC, PIT_DECISIONS_TOPIC]
++EARLIEST_TOPICS = {STANDINGS_TOPIC, CAR_STATE_TOPIC, PIT_DECISIONS_TOPIC, CHIEF_TOPIC, UNDERCUT_TOPIC}
++ALL_TOPICS = [TELEMETRY_TOPIC, STANDINGS_TOPIC, CAR_STATE_TOPIC, PIT_DECISIONS_TOPIC, CHIEF_TOPIC, UNDERCUT_TOPIC]
+ 
+ # Remediation for a card that is missing a key, or an environment that rejects it.
+ CARD_REMEDIATION = "Recreate the card with `uv run deploy` (choose the Agentic Pit Decisions lab)."
+@@ -264,6 +266,8 @@ def run_consumer(creds: dict[str, str], state: RaceState, stop) -> None:
+         STANDINGS_TOPIC: state.update_standing,
+         CAR_STATE_TOPIC: state.update_car_state,
+         PIT_DECISIONS_TOPIC: state.add_decision,
++        CHIEF_TOPIC: state.add_chief,
++        UNDERCUT_TOPIC: state.add_undercut,
+     }
+ 
+     try:
+diff --git a/scripts/pit_decisions/pitwall/state.py b/scripts/pit_decisions/pitwall/state.py
+index 7d5594b..441f4c4 100644
+--- a/scripts/pit_decisions/pitwall/state.py
++++ b/scripts/pit_decisions/pitwall/state.py
+@@ -36,6 +36,8 @@ class RaceState:
+         self._decisions: deque[dict] = deque(maxlen=MAX_DECISIONS)
+         self.seen_car_state = False
+         self.seen_pit_decisions = False
++        self._chief: deque[dict] = deque(maxlen=MAX_DECISIONS)
++        self._undercut: deque[dict] = deque(maxlen=MAX_DECISIONS)
+         self._last_msg_ts = 0.0
+         self._connection_error: dict | None = None
+ 
+@@ -86,6 +88,16 @@ class RaceState:
+             self.seen_pit_decisions = True
+             self._last_msg_ts = time.time()
+ 
++    def add_chief(self, record: dict) -> None:
++        with self._lock:
++            self._chief.append(record)
++            self._last_msg_ts = time.time()
++
++    def add_undercut(self, record: dict) -> None:
++        with self._lock:
++            self._undercut.append(record)
++            self._last_msg_ts = time.time()
++
+     def _shown_car_state(self) -> dict | None:
+         """The car_state row for the lap of the newest decision, else the newest row.
+ 
+@@ -119,6 +131,8 @@ class RaceState:
+                 "standings": standings,
+                 "car_state": self._shown_car_state(),
+                 "decisions": list(self._decisions),
++                "chief": list(self._chief),
++                "undercut": list(self._undercut),
+                 "reveal": {
+                     "car_state": self.seen_car_state,
+                     "pit_decisions": self.seen_pit_decisions,
+diff --git a/scripts/pit_decisions/pitwall/static/index.html b/scripts/pit_decisions/pitwall/static/index.html
+index 3044879..52a9ad8 100644
+--- a/scripts/pit_decisions/pitwall/static/index.html
++++ b/scripts/pit_decisions/pitwall/static/index.html
+@@ -96,6 +96,36 @@
+         <ul class="feed" id="agent-feed"></ul>
+       </div>
+     </section>
++    <!-- Chief Strategist panel (chief_decisions + undercut_calls) -->
++    <section class="card lab-card" id="chief-card">
++      <h2 class="card-title">CHIEF STRATEGIST · TEAM RADIO <span class="tag">chief_decisions · undercut_calls</span></h2>
++      <div class="lab-locked" id="chief-locked">
++        <span class="lock">🔒</span>
++        <p>Build <code>chief_decisions</code> to activate.<br/>The Pit Wall Council's final calls stream in here.</p>
++      </div>
++      <div class="lab-live hidden" id="chief-live">
++        <div class="chief-top">
++          <div class="agent-banner" id="chief-banner">STAY OUT</div>
++          <div class="chief-votes">
++            <div><span class="anom-l">TIRE AGENT</span><span class="anom-v" id="chief-tire">--</span></div>
++            <div><span class="anom-l">UNDERCUT AGENT</span><span class="anom-v" id="chief-undercut">--</span></div>
++            <div><span class="anom-l">IF WE PIT NOW</span><span class="anom-v" id="chief-proj">--</span></div>
++            <div><span class="anom-l">PACE LOSS (3 LAPS)</span><span class="anom-v" id="chief-pace">--</span></div>
++          </div>
++        </div>
++        <div class="radio" id="chief-radio">--</div>
++        <div class="chief-cols">
++          <div>
++            <h3 class="feed-title">RADIO LOG</h3>
++            <ul class="feed" id="chief-feed"></ul>
++          </div>
++          <div>
++            <h3 class="feed-title">UNDERCUT RADAR · RIVAL STOPS</h3>
++            <ul class="feed" id="undercut-feed"></ul>
++          </div>
++        </div>
++      </div>
++    </section>
+   </main>
+ 
+   <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"
+diff --git a/scripts/pit_decisions/pitwall/static/pitwall.css b/scripts/pit_decisions/pitwall/static/pitwall.css
+index 467bbbb..54828aa 100644
+--- a/scripts/pit_decisions/pitwall/static/pitwall.css
++++ b/scripts/pit_decisions/pitwall/static/pitwall.css
+@@ -66,7 +66,8 @@ select.circuit option { background: #111a26; color: #e6edf5; letter-spacing: 1px
+   grid-template-areas:
+     "track board"
+     "telem board"
+-    "anomaly agent";
++    "anomaly agent"
++    "chief chief";
+   gap: 16px;
+   padding: 18px 22px;
+   max-width: 1500px;
+@@ -77,6 +78,7 @@ select.circuit option { background: #111a26; color: #e6edf5; letter-spacing: 1px
+ .telem-card { grid-area: telem; }
+ #anomaly-card { grid-area: anomaly; }
+ #agent-card { grid-area: agent; }
++#chief-card { grid-area: chief; }
+ 
+ .card {
+   background: var(--panel);
+@@ -219,5 +221,25 @@ select.circuit option { background: #111a26; color: #e6edf5; letter-spacing: 1px
+ @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.55; } }
+ 
+ @media (max-width: 1000px) {
+-  .grid { grid-template-columns: 1fr; grid-template-areas: "track" "telem" "board" "anomaly" "agent"; }
++  .grid { grid-template-columns: 1fr; grid-template-areas: "track" "telem" "board" "anomaly" "agent" "chief"; }
++  .chief-top, .chief-cols { grid-template-columns: 1fr; }
+ }
++
++/* ---- Chief Strategist panel ---- */
++.chief-top { display: grid; grid-template-columns: 1fr 1.6fr; gap: 14px; align-items: center; }
++.chief-top .agent-banner { margin-bottom: 0; }
++.chief-votes { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; text-align: center; }
++.chief-votes .anom-v { font-size: 1rem; }
++.radio {
++  margin: 12px 0 4px; padding: 12px 16px; border-radius: 10px;
++  background: #0d1622; border-left: 4px solid var(--amber);
++  font-size: 1.05rem; font-style: italic; line-height: 1.45;
++}
++.radio::before { content: "📻 "; font-style: normal; }
++.chief-cols { display: grid; grid-template-columns: 1.4fr 1fr; gap: 16px; }
++.chief-cols .feed { max-height: 170px; }
++.feed .f-radio { color: var(--text, #cfd8e3); font-style: italic; }
++.f-sug.BOX-THIS-LAP { color: var(--red); }
++.f-sug.BOX-NEXT-LAP { color: var(--amber); }
++.f-sug.COVER { color: var(--amber); }
++.f-sug.HOLD { color: var(--green); }
+diff --git a/scripts/pit_decisions/pitwall/static/pitwall.js b/scripts/pit_decisions/pitwall/static/pitwall.js
+index a2a3347..1e1b26a 100644
+--- a/scripts/pit_decisions/pitwall/static/pitwall.js
++++ b/scripts/pit_decisions/pitwall/static/pitwall.js
+@@ -104,6 +104,7 @@ function render(s) {
+   renderTelemetry(s.telemetry, s.standings);
+   renderAnomaly(s);
+   renderAgent(s);
++  renderChief(s);
+ }
+ 
+ function renderBoard(standings) {
+@@ -188,6 +189,55 @@ function renderAgent(s) {
+   }
+ }
+ 
++function esc(v) {
++  return String(v ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
++}
++function chiefClass(c) {
++  if (c === "BOX THIS LAP") return "pit-now";
++  if (c === "BOX NEXT LAP") return "pit-soon";
++  return "stay-out";
++}
++function renderChief(s) {
++  const locked = document.getElementById("chief-locked");
++  const live = document.getElementById("chief-live");
++  const chief = s.chief || [];
++  if (!chief.length) { locked.classList.remove("hidden"); live.classList.add("hidden"); return; }
++  locked.classList.add("hidden"); live.classList.remove("hidden");
++  const d = chief[chief.length - 1];
++  const call = (d.final_call || "--").replace(/"/g, "");
++  const banner = document.getElementById("chief-banner");
++  banner.textContent = call;
++  banner.className = "agent-banner " + chiefClass(call);
++  document.getElementById("chief-tire").textContent = d.tire_call || "--";
++  document.getElementById("chief-undercut").textContent =
++    d.undercut_call ? `${d.undercut_call}${d.rival_driver ? " · " + d.rival_driver.split(" ").pop() : ""}` : "--";
++  document.getElementById("chief-proj").textContent =
++    d.projected_position_if_pit_now != null ? "P" + d.projected_position_if_pit_now : "--";
++  document.getElementById("chief-pace").textContent =
++    d.pace_loss_3_laps_sec != null ? (d.pace_loss_3_laps_sec >= 0 ? "+" : "") + fmt(d.pace_loss_3_laps_sec, 2) + "s" : "--";
++  document.getElementById("chief-radio").textContent = (d.radio_message || "--").replace(/^"|"$/g, "");
++
++  const feed = document.getElementById("chief-feed");
++  feed.innerHTML = "";
++  for (const x of [...chief].reverse()) {
++    const c = (x.final_call || "").replace(/"/g, "");
++    const li = document.createElement("li");
++    li.innerHTML = `<span class="f-lap">L${esc(x.lap)}</span>` +
++      `<span class="f-sug ${esc(c.replace(/ /g, "-"))}">${esc(c)}</span>` +
++      `<span class="f-radio">${esc((x.radio_message || "").replace(/^"|"$/g, ""))}</span>`;
++    feed.appendChild(li);
++  }
++  const uf = document.getElementById("undercut-feed");
++  uf.innerHTML = "";
++  for (const x of [...(s.undercut || [])].reverse()) {
++    const li = document.createElement("li");
++    li.innerHTML = `<span class="f-lap">L${esc(x.lap)}</span>` +
++      `<span class="f-sug ${esc(x.radar_call || "")}">${esc(x.radar_call || "--")}</span>` +
++      `<span class="f-ctx">${esc(x.rival_driver)} → ${esc(x.rival_new_compound)} (${esc(x.threat_level || "?")})</span>`;
++    uf.appendChild(li);
++  }
++}
++
+ // ---- track animation loop ----
+ function animate() {
+   const now = performance.now();
